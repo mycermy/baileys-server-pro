@@ -22,6 +22,7 @@ services:
       - RATE_LIMIT_DELAY_MS=${RATE_LIMIT_DELAY_MS:-2000}
       - API_KEY=${API_KEY:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - WA_VERSION=${WA_VERSION:-}
     # IMPORTANT — see README.md "Deployment files" section.
     # This stack uses named volumes intentionally for production (VPS).
     # Do NOT change to bind mounts here without also updating the VPS backup/restore strategy.
