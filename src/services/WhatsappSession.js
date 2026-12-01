@@ -8,6 +8,8 @@ import {
     useMultiFileAuthState,
     DisconnectReason,
     fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
+    Browsers, // identiti klien yang diselenggara library, bukan versi Chrome rekaan
     downloadMediaMessage, // -> IMPORTADO PARA DESCARGAR ARCHIVOS
 } from "@whiskeysockets/baileys";
 
@@ -40,6 +42,7 @@ class WhatsappSession {
             this.sessionId
         );
         this.retryCount = 0;
+        this.failedAt = null;
         this.maxRetry = 5;
         this.webhookUrl = webhookUrl;
 
@@ -178,6 +181,60 @@ class WhatsappSession {
     }
 
     /**
+     * Resolve the WhatsApp Web client version to advertise during the handshake.
+     *
+     * `fetchLatestBaileysVersion()` reads the version from the Baileys repo on
+     * GitHub, which lags WhatsApp's live client. Once it goes stale WhatsApp
+     * rejects the handshake and Baileys reports it as
+     * `statusCode: 405, "Connection Failure"` on every session simultaneously
+     * (405 is a handshake rejection — it is NOT a logout, which is 401).
+     * `fetchLatestWaWebVersion()` reads the live `client_revision` from
+     * web.whatsapp.com/sw.js instead.
+     *
+     * Order: explicit WA_VERSION pin -> live sw.js -> GitHub master -> library default.
+     * The pin exists so a broken scrape can be overridden without a rebuild.
+     *
+     * @returns {Promise<number[]|undefined>} e.g. [2, 3000, 1056633114],
+     *   or undefined to let makeWASocket use its own default.
+     */
+    static async resolveWaVersion() {
+        const pinned = (process.env.WA_VERSION || "").trim();
+        if (pinned) {
+            const parts = pinned.split(".").map((part) => parseInt(part, 10));
+            if (parts.length === 3 && parts.every((part) => Number.isInteger(part))) {
+                logger.info(`[version] Using WA_VERSION pin: ${pinned}`);
+                return parts;
+            }
+            logger.warn(
+                `[version] Ignoring malformed WA_VERSION="${pinned}" (expected X.Y.Z)`
+            );
+        }
+
+        try {
+            const { version, isLatest } = await fetchLatestWaWebVersion();
+            if (isLatest) {
+                logger.info(
+                    `[version] Using live WhatsApp Web client version: ${version.join(".")}`
+                );
+                return version;
+            }
+        } catch (error) {
+            logger.warn(`[version] Could not read live WhatsApp Web version: ${error.message}`);
+        }
+
+        try {
+            const { version } = await fetchLatestBaileysVersion();
+            logger.warn(
+                `[version] Falling back to Baileys GitHub version: ${version.join(".")} — this may be stale and rejected with 405`
+            );
+            return version;
+        } catch (error) {
+            logger.error(`[version] Could not resolve any version: ${error.message}`);
+            return undefined;
+        }
+    }
+
+    /**
      * Initializes the WhatsApp socket connection and authentication state.
      * @returns {Promise<void>}
      */
@@ -186,17 +243,22 @@ class WhatsappSession {
             const { state, saveCreds } = await useMultiFileAuthState(
                 this.authPath
             );
-            const { version } = await fetchLatestBaileysVersion();
+            const version = await WhatsappSession.resolveWaVersion();
 
-            this.sock = makeWASocket({
+            const sock = makeWASocket({
                 version,
                 auth: state,
                 printQRInTerminal: false,
                 logger: this.logger,
-                browser: ["OlimpoCRM", "Chrome", "111.0.0.0"],
+                // The browser identity is NOT the cause of the 405 handshake
+                // rejection — the advertised VERSION is (see resolveWaVersion()).
+                // `Browsers.ubuntu("Chrome")` is used only so we stop hard-coding a
+                // 2023 client identity; the library keeps this one current.
+                browser: Browsers.ubuntu("Chrome"),
                 getMessage: this.getMessage.bind(this),
                 msgRetryCounterMap: {},
             });
+            this.sock = sock;
 
             this.sock.ev.on("messages.upsert", (m) => this.handleMessages(m));
 
@@ -231,9 +293,8 @@ class WhatsappSession {
                 );
             });
 
-            this.sock.ev.on(
-                "connection.update",
-                this.handleConnectionUpdate.bind(this)
+            this.sock.ev.on("connection.update", (update) =>
+                this.handleConnectionUpdate(update, sock)
             );
 
             this.sock.ev.on("creds.update", saveCreds);
@@ -369,8 +430,19 @@ class WhatsappSession {
     /**
      * Handles connection updates, manages QR code, reconnection logic, and session cleanup.
      * @param {object} update - Baileys connection update event object.
+     * @param {object} [sock] - The socket that emitted this event.
      */
-    handleConnectionUpdate(update) {
+    handleConnectionUpdate(update, sock = this.sock) {
+        // A socket that has already been superseded (init() ran again after a
+        // retry) must not drive this session's state: its late "loggedOut" would
+        // delete the credentials the CURRENT socket is using.
+        if (sock !== this.sock) {
+            logger.debug(
+                `[${this.sessionId}] Ignoring connection.update from a superseded socket`
+            );
+            return;
+        }
+
         const { connection, lastDisconnect, qr } = update;
         this.status = connection || this.status;
         if (qr) this.qr = qr;
@@ -404,13 +476,14 @@ class WhatsappSession {
                 logger.warn(
                     `[${this.sessionId}] Session permanently closed (logout). Cleaning files...`
                 );
-                this.cleanup();
+                this.cleanup(sock);
             }
         } else if (connection === "open") {
             logger.info(
                 `[${this.sessionId}] Connection established successfully!`
             );
             this.retryCount = 0;
+            this.failedAt = null;
             this.qr = null;
             this.processMessageQueue();
         }
@@ -427,6 +500,7 @@ class WhatsappSession {
                 `[${this.sessionId}] Maximum number of retries reached (${this.maxRetry}). Aborting.`
             );
             this.status = "max_retries_reached";
+            this.failedAt = Date.now();
             return;
         }
 
@@ -746,9 +820,19 @@ class WhatsappSession {
 
     /**
      * Cleans up session files and removes the session from SessionManager.
+     * @param {object} [sock] - The socket requesting cleanup.
      * @returns {Promise<void>}
      */
-    async cleanup() {
+    async cleanup(sock = this.sock) {
+        // Defensive: only the socket that is still current may tear the session
+        // down. Deleting authPath here wipes the pairing for the whole session.
+        if (sock && this.sock !== sock) {
+            logger.warn(
+                `[${this.sessionId}] Skipping cleanup — the socket that failed has been superseded`
+            );
+            return;
+        }
+
         this.status = "close";
         try {
             await fs.rm(this.authPath, { recursive: true, force: true });

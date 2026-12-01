@@ -33,6 +33,9 @@ try {
 
     SessionManager.restoreSessions();
     console.log("✅ Sessions restored");
+
+    SessionManager.startWatchdog();
+    console.log("✅ Watchdog started");
 } catch (error) {
     console.error("❌ Error during initialization:", error);
     process.exit(1);

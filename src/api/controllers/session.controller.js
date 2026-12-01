@@ -42,7 +42,7 @@ class SessionController {
                 sessionId: sessionId,
             });
         } catch (error) {
-            logger.error({ error }, `Error al iniciar la sesión ${sessionId}`);
+            logger.error({ error }, `Error starting the session ${sessionId}`);
             res.status(500).json({
                 success: false,
                 message: "Error starting the session.",
@@ -97,7 +97,7 @@ class SessionController {
         // If session failed, restart it here.
         if (session.status === "max_retries_reached") {
             logger.info(
-                `[${sessionId}] Solicitud de QR para sesión fallida. Reiniciando desde 'qr'`
+                `[${sessionId}] QR requested for a failed session. Restarting from 'qr'`
             );
 
             session.retryCount = 0;
@@ -168,13 +168,13 @@ class SessionController {
             const result = await session.sendMessage(number, message);
             res.status(200).json({
                 success: true,
-                message: "Mensaje enviado exitosamente.",
+                message: "Message sent successfully.",
                 details: result,
             });
         } catch (error) {
             logger.error(
                 { error },
-                `Error al enviar mensaje desde ${sessionId}`
+                `Error sending message from ${sessionId}`
             );
 
             // Check if it's a rate limit error
@@ -190,6 +190,10 @@ class SessionController {
                 success: false,
                 message: "Error sending the message.",
                 error: error.message,
+                details: {
+                    statusCode: error.output?.statusCode ?? error.status ?? null,
+                    data: error.data ?? null,
+                },
             });
         }
     }
@@ -242,7 +246,7 @@ class SessionController {
             if (file) await fs.unlink(file.path);
             logger.error(
                 { error },
-                `Error al actualizar estado desde ${sessionId}`
+                `Error updating status from ${sessionId}`
             );
 
             if (error.message.includes("rate limit")) {
@@ -273,10 +277,10 @@ class SessionController {
     async sendImage(req, res) {
         const { sessionId } = req.params;
         const { number, caption } = req.body;
-        const file = req.file; // multer nos da el archivo aquí
+        const file = req.file; // multer gives us the uploaded file here
 
         if (!number || !file) {
-            if (file) await fs.unlink(file.path); // Limpia el archivo si algo más faltó
+            if (file) await fs.unlink(file.path); // Clean up if something else was missing
             return res.status(400).json({
                 success: false,
                 message: "The number and image file are required.",
@@ -303,7 +307,7 @@ class SessionController {
         } catch (error) {
             logger.error(
                 { error },
-                `Error al enviar imagen desde ${sessionId}`
+                `Error sending image from ${sessionId}`
             );
 
             // Check if it's a rate limit error
@@ -364,7 +368,7 @@ class SessionController {
         let rateLimitError = false;
 
         try {
-            // -> Pasamos la ruta, nombre original, mimetype Y caption del archivo
+            // -> Pass the path, original name, mimetype AND caption of the file
             const result = await session.sendDocument(
                 number,
                 file.path,
@@ -380,7 +384,7 @@ class SessionController {
         } catch (error) {
             logger.error(
                 { error },
-                `Error al enviar documento desde ${sessionId}`
+                `Error sending document from ${sessionId}`
             );
 
             // Check if it's a rate limit error

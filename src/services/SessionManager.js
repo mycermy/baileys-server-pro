@@ -13,6 +13,7 @@ const SESSIONS_DIR = path.join(__dirname, "..", "..", "sessions");
 class SessionManager {
     constructor() {
         this.sessions = new Map();
+        this.watchdogTimer = null;
     }
 
     async startSession(sessionId, webhookUrl) {
@@ -62,6 +63,7 @@ class SessionManager {
                     `[${sessionId}] The session is in failed state. Restarting from 'start'`
                 );
                 existingSession.retryCount = 0;
+                existingSession.failedAt = null;
                 existingSession.status = "starting";
                 
                 await existingSession.init();
@@ -127,6 +129,68 @@ class SessionManager {
 
     getSession(sessionId) {
         return this.sessions.get(sessionId);
+    }
+
+    /**
+     * Periodically revive sessions parked in "max_retries_reached".
+     *
+     * `startReconnecting()` gives up after `maxRetry` attempts and never tries
+     * again, so one transient outage parks a session forever and only a manual
+     * container restart brings it back. This sweep re-arms it after a cooldown.
+     *
+     * Call it on the exported instance (`SessionManager.startWatchdog()`), which is
+     * what server.js does — the sweep iterates this instance's `sessions` Map.
+     *
+     * Tunables (env):
+     *   WATCHDOG_INTERVAL_MS  how often to sweep      (default 300000 = 5 min)
+     *   RETRY_COOLDOWN_MS     how long to stay parked (default 900000 = 15 min)
+     */
+    startWatchdog() {
+        if (this.watchdogTimer) {
+            return;
+        }
+
+        const sweepMs = parseInt(process.env.WATCHDOG_INTERVAL_MS || "300000", 10);
+        const cooldownMs = parseInt(process.env.RETRY_COOLDOWN_MS || "900000", 10);
+
+        this.watchdogTimer = setInterval(() => {
+            const now = Date.now();
+
+            for (const [sessionId, session] of this.sessions) {
+                if (session.status !== "max_retries_reached") {
+                    continue;
+                }
+
+                const parkedFor = now - (session.failedAt || 0);
+                if (parkedFor < cooldownMs) {
+                    continue;
+                }
+
+                logger.info(
+                    `[${sessionId}] Watchdog reviving session after ${Math.round(
+                        parkedFor / 1000
+                    )}s parked`
+                );
+
+                session.retryCount = 0;
+                session.failedAt = null;
+                session.status = "starting";
+
+                session.init().catch((error) => {
+                    logger.error(
+                        { error },
+                        `[${sessionId}] Watchdog restart failed`
+                    );
+                });
+            }
+        }, sweepMs);
+
+        // Never hold the process open just for the watchdog.
+        this.watchdogTimer.unref?.();
+
+        logger.info(
+            `Watchdog started — sweep ${sweepMs}ms, cooldown ${cooldownMs}ms`
+        );
     }
 
     /**
