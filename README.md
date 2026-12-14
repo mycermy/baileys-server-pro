@@ -28,6 +28,12 @@ nano .env
 - **`NODE_ENV`** - Environment mode (default: production)
 - **`API_KEY`** *(optional)* — When set, every request to a path under `/api/` must include the header `X-API-Key: <value>`. Acts as a **global (unrestricted) key** — it can reach all sessions and the key-management endpoints. Paths outside `/api/` — the dashboard (`/`, static assets), `/health`, and `/api-docs` — remain open without a key (network-layer controls restrict those). `/api/config` is also exempt because it is the Docker healthcheck target in `docker-compose.yml` and only returns the public base URL. The built-in dashboard prompts for the key once per browser session and stores it in `sessionStorage` (never written to disk). When `API_KEY` is empty the server is unauthenticated (backward-compatible default).
 - **`CORS_ORIGINS`** *(optional)* — Comma-separated list of allowed `Origin` header values, e.g. `https://app.example.com,https://admin.example.com`. Server-to-server requests (no `Origin` header, e.g. from Laravel/Guzzle) are always allowed. When empty, CORS is fully permissive.
+- **`NODE_OPTIONS`** — Keep `--dns-result-order=ipv4first`. The container has no IPv6, so Node must resolve IPv4 first or WhatsApp connections fail intermittently. Set in `portainer-stack.yml` so it survives redeploys.
+- **`BAILEYS_LOG_LEVEL`** *(optional)* — Baileys' internal pino level (default `silent`). Accepts `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent` (case-insensitive); any other value falls back to `silent` with a warning instead of crashing the server. Set `debug` briefly to see the real disconnect payload; it can contain key material, so do not leave it on.
+- **`WATCHDOG_INTERVAL_MS`** *(optional)* — How often the session watchdog sweeps parked sessions (default `300000`).
+- **`RETRY_COOLDOWN_MS`** *(optional)* — How long a parked session waits before the watchdog retries it (default `900000`).
+- **`MAX_QUEUE_SIZE`** *(optional)* — Maximum messages queued per session while disconnected (default `100`); the oldest are dropped first. Non-positive or non-numeric values are clamped to `100`.
+- **`WA_VERSION`** — **Leave empty in production** so the server follows the live WhatsApp Web client version read from `sw.js`. A pin goes stale within weeks and is rejected (405 / permanent 500 `Connection Failure`). If a pin is set, the server logs a warning whenever it differs from the live version.
 
 #### Per-session API-key registry (`sessions/keys.json`)
 
@@ -280,6 +286,26 @@ The server saves credentials in the `/usr/src/app/sessions` folder inside the co
    docker exec baileys-server-pro ls -la /usr/src/app/sessions/ZRInvois/
    ```
 3. If `creds.json` is missing, the container is using an empty volume. Restore it from a backup or re-scan the QR code.
+
+### Session stuck at `needs_repair`?
+
+A `needs_repair` status means WhatsApp **permanently** rejected the stored credentials
+(statusCode 401/403/411, or 500 with error `Connection Failure`). Retrying — and
+`GET /qr` — cannot help: the rejected creds make Baileys take the login path, so no QR is
+ever emitted. `GET /qr` and the watchdog both deliberately refuse to restart such a session.
+
+Recover it with one call:
+
+```bash
+curl -X POST http://127.0.0.1:3000/api/sessions/ZRInvois/repair -H "X-API-Key: $API_KEY"
+# → { "success": true, "status": "connecting", "qr": "2@..." }
+```
+
+The rejected credential folder is archived to `sessions/<sessionId>.rejected-<timestamp>`
+(never deleted) and `webhookUrl` is preserved. Scan the returned QR to re-link the device.
+
+A disconnect with `Stream Errored (ack)` / statusCode 500 is **transient** and still reconnects
+automatically — only the states above require re-pairing.
 
 ---
 

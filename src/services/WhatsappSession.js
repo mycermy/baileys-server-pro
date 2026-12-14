@@ -20,6 +20,43 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 /**
+ * Log levels understood by pino. Anything outside this list makes
+ * `pino({ level })` THROW ("default level:X must be included in custom
+ * levels"), and this constructor is reached from restoreSessions() under
+ * server.js, whose catch handler calls process.exit(1) => crash loop. An env
+ * var typo must never be fatal, so unknown values fall back to "silent".
+ */
+const VALID_LOG_LEVELS = new Set([
+    "fatal",
+    "error",
+    "warn",
+    "info",
+    "debug",
+    "trace",
+    "silent",
+]);
+
+/**
+ * Resolve BAILEYS_LOG_LEVEL to a level pino accepts.
+ *
+ * @param {string|undefined} raw - Raw env value.
+ * @returns {string} A member of VALID_LOG_LEVELS.
+ */
+function resolveBaileysLogLevel(raw) {
+    if (raw === undefined || raw === null || raw === "") return "silent";
+
+    const level = String(raw).trim().toLowerCase();
+    if (VALID_LOG_LEVELS.has(level)) return level;
+
+    console.warn(
+        `Invalid BAILEYS_LOG_LEVEL "${raw}" — expected one of ${[
+            ...VALID_LOG_LEVELS,
+        ].join(", ")}. Falling back to "silent".`
+    );
+    return "silent";
+}
+
+/**
  * Represents a WhatsApp session, manages connection, authentication, message queue, and webhook integration.
  */
 class WhatsappSession {
@@ -33,7 +70,12 @@ class WhatsappSession {
         this.sock = null;
         this.status = "starting";
         this.qr = null;
-        this.logger = pino({ level: "silent" }); // Changed from "silent" to see Baileys errors
+        // Baileys' own logger. Hidden by default (silent) to avoid log spam, but
+        // env-driven so the real disconnect payload can be surfaced on demand:
+        //   BAILEYS_LOG_LEVEL=debug
+        this.logger = pino({
+            level: resolveBaileysLogLevel(process.env.BAILEYS_LOG_LEVEL),
+        });
         this.authPath = path.join(
             __dirname,
             "..",
@@ -46,8 +88,27 @@ class WhatsappSession {
         this.maxRetry = 5;
         this.webhookUrl = webhookUrl;
 
+        // Terminal state used when WhatsApp permanently rejects the credentials
+        // (see _classifyDisconnect). A session in this state requires a human
+        // re-pair via POST /api/sessions/:sessionId/repair — it is never
+        // auto-revived with the rejected credentials.
+        this.repairReason = null;
+
         this.messageQueue = [];
         this.isProcessingQueue = false;
+        // Upper bound on the queue so a permanently dead session cannot grow
+        // it without limit. Oldest entries are dropped when the cap is hit.
+        // A malformed value is clamped, NOT merely `|| 100`: `||` passes a
+        // negative straight through, and a negative cap made the drop loop in
+        // sendMessage() compare `length >= cap` forever without ever awaiting.
+        const parsedMaxQueueSize = parseInt(
+            process.env.MAX_QUEUE_SIZE || "100",
+            10
+        );
+        this.maxQueueSize =
+            Number.isFinite(parsedMaxQueueSize) && parsedMaxQueueSize > 0
+                ? parsedMaxQueueSize
+                : 100;
 
         // Message history storage for getMessage/msgRetryHandler
         this.messageHistory = new Map();
@@ -203,6 +264,27 @@ class WhatsappSession {
             const parts = pinned.split(".").map((part) => parseInt(part, 10));
             if (parts.length === 3 && parts.every((part) => Number.isInteger(part))) {
                 logger.info(`[version] Using WA_VERSION pin: ${pinned}`);
+
+                // The pin intentionally wins (explicit config must be obeyed),
+                // but a stale pin is a silent time bomb. Fetch the live version
+                // and warn when it has drifted. Never fatal.
+                try {
+                    const { version: live } = await fetchLatestWaWebVersion();
+                    if (
+                        Array.isArray(live) &&
+                        live.length === 3 &&
+                        live.join(".") !== parts.join(".")
+                    ) {
+                        logger.warn(
+                            `[version] WA_VERSION pin ${pinned} differs from the live WhatsApp Web version ${live.join(".")} — the pin will go stale. Unset WA_VERSION in production to follow live.`
+                        );
+                    }
+                } catch (error) {
+                    logger.debug(
+                        `[version] Could not compare WA_VERSION pin with the live version: ${error.message}`
+                    );
+                }
+
                 return parts;
             }
             logger.warn(
@@ -240,6 +322,31 @@ class WhatsappSession {
      */
     async init() {
         try {
+            // Tear down a socket left over from a previous attempt. Without
+            // this, every retry leaks a socket plus its listeners.
+            if (this.sock) {
+                const previous = this.sock;
+                try {
+                    previous.ev?.removeAllListeners?.();
+                } catch (error) {
+                    logger.debug(
+                        `[${this.sessionId}] Could not remove listeners from the superseded socket: ${error.message}`
+                    );
+                }
+                try {
+                    previous.end(undefined);
+                } catch (error) {
+                    logger.debug(
+                        `[${this.sessionId}] Could not end the superseded socket: ${error.message}`
+                    );
+                }
+                // Null it out so the identity guard in handleConnectionUpdate
+                // keeps working: a late event from `previous` is emitted with
+                // that old socket reference, which no longer equals this.sock
+                // (null until the new socket is assigned), so it is ignored.
+                this.sock = null;
+            }
+
             const { state, saveCreds } = await useMultiFileAuthState(
                 this.authPath
             );
@@ -460,6 +567,14 @@ class WhatsappSession {
             logger.warn(
                 `[${this.sessionId}] Connection closed, statusCode: ${statusCode}, error: ${errorMessage}`
             );
+            // Compact single line — the reason must be visible at warn level.
+            // The full object is only dumped at debug (it can be megabytes).
+            logger.warn(
+                `[${this.sessionId}] Disconnect detail — ${this._disconnectDetail(
+                    lastDisconnect?.error,
+                    statusCode
+                )}`
+            );
             logger.debug(
                 `[${this.sessionId}] Full disconnect error: ${fullError}`
             );
@@ -470,23 +585,123 @@ class WhatsappSession {
                 `[${this.sessionId}] shouldReconnect: ${shouldReconnect}`
             );
 
-            if (shouldReconnect) {
-                this.startReconnecting();
-            } else {
+            if (!shouldReconnect) {
+                // 401 loggedOut — pre-existing logout/cleanup path, unchanged.
                 logger.warn(
                     `[${this.sessionId}] Session permanently closed (logout). Cleaning files...`
                 );
                 this.cleanup(sock);
+                return;
             }
+
+            const classification = this._classifyDisconnect(
+                lastDisconnect?.error,
+                statusCode
+            );
+
+            if (classification.permanent) {
+                // Credentials were rejected by the server (e.g. 500 "Connection
+                // Failure"). Retrying with the same creds can never succeed, so
+                // park the session and wait for a human re-pair via POST /repair.
+                this.status = "needs_repair";
+                this.repairReason = classification.reason;
+                this.failedAt = Date.now();
+
+                const discarded = this.messageQueue.length;
+                // Clear IN PLACE. Reassigning a fresh array would strand an
+                // in-flight processMessageQueue() on the old one, whose error
+                // path does `unshift(job)` — resurrecting a stale job.
+                this.messageQueue.length = 0;
+                if (discarded > 0) {
+                    logger.warn(
+                        `[${this.sessionId}] Discarded ${discarded} queued message(s) — the session cannot deliver them.`
+                    );
+                }
+
+                logger.error(
+                    `[${this.sessionId}] Permanent disconnect (${classification.reason}). Retries stopped — call POST /api/sessions/${this.sessionId}/repair to re-pair.`
+                );
+                return;
+            }
+
+            // Transient (e.g. "Stream Errored (ack)" 500, 408/428/503/515) —
+            // keep the existing retry behaviour unchanged.
+            this.startReconnecting();
         } else if (connection === "open") {
             logger.info(
                 `[${this.sessionId}] Connection established successfully!`
             );
             this.retryCount = 0;
             this.failedAt = null;
+            this.repairReason = null;
             this.qr = null;
             this.processMessageQueue();
         }
+    }
+
+    /**
+     * Decide whether a disconnect is permanent (credentials rejected — needs
+     * human re-pairing) or transient (retry may succeed).
+     *
+     * Evidence from production:
+     *  - statusCode 500 + error.message "Stream Errored (ack)"  → TRANSIENT
+     *    (recovered successfully every ~50 minutes, do not regress this).
+     *  - statusCode 500 + error.message "Connection Failure"    → PERMANENT
+     *    (CB:failure, server rejected the login payload; never reconnected).
+     *  - 401 loggedOut / 403 forbidden / 411 multideviceMismatch → PERMANENT.
+     *
+     * @param {object} error - lastDisconnect.error
+     * @param {number|undefined} statusCode - error.output.statusCode
+     * @returns {{permanent: boolean, reason: string}}
+     * @private
+     */
+    _classifyDisconnect(error, statusCode) {
+        const message = error?.message || "unknown";
+        const data = error?.data || {};
+        const detail = [
+            `statusCode=${statusCode ?? "none"}`,
+            `error="${message}"`,
+            data.reason ? `reason="${data.reason}"` : null,
+            data.message ? `data.message="${data.message}"` : null,
+            data.location ? `location="${data.location}"` : null,
+        ]
+            .filter(Boolean)
+            .join(", ");
+
+        if (statusCode === 401 || statusCode === 403 || statusCode === 411) {
+            return { permanent: true, reason: `http_${statusCode} (${message})` };
+        }
+
+        if (statusCode === 500 && message === "Connection Failure") {
+            return { permanent: true, reason: `connection_failure (${detail})` };
+        }
+
+        return { permanent: false, reason: detail };
+    }
+
+    /**
+     * Build a COMPACT one-line description of a disconnect error for logging.
+     * Never include the full error object — it contains key material.
+     * @param {object} error - lastDisconnect.error
+     * @param {number|undefined} statusCode
+     * @returns {string}
+     * @private
+     */
+    _disconnectDetail(error, statusCode) {
+        const data = error?.data || {};
+        const parts = {
+            statusCode: statusCode ?? null,
+            message: error?.message ?? null,
+            reason: data.reason ?? null,
+            dataMessage: data.message ?? null,
+            location: data.location ?? null,
+            payloadMessage: error?.output?.payload?.message ?? null,
+        };
+
+        return Object.entries(parts)
+            .filter(([, value]) => value !== null && value !== undefined)
+            .map(([key, value]) => `${key}=${value}`)
+            .join(" | ");
     }
 
     /**
@@ -515,7 +730,18 @@ class WhatsappSession {
             }. Waiting ${Math.round(totalDelay / 1000)} seconds.`
         );
 
-        setTimeout(() => this.init(), totalDelay);
+        // The session may reach needs_repair (permanent close) before this
+        // timer fires. Re-initialising with credentials WhatsApp already
+        // rejected would only burn a retry, so bail out instead.
+        setTimeout(() => {
+            if (this.status === "needs_repair") {
+                logger.debug(
+                    `[${this.sessionId}] Skipping scheduled reconnect — the session needs re-pairing.`
+                );
+                return;
+            }
+            this.init();
+        }, totalDelay);
     }
 
     /**
@@ -529,7 +755,34 @@ class WhatsappSession {
             `[${this.sessionId}] Request to send message. Current status: "${this.status}"`
         );
 
+        // A session whose credentials were rejected can never deliver. Do NOT
+        // queue (that silently swallowed messages and made callers believe the
+        // send succeeded) — report the terminal state instead.
+        if (this.status === "needs_repair") {
+            logger.warn(
+                `[${this.sessionId}] Refusing to queue message for ${number} — session needs re-pairing (${this.repairReason || "unknown reason"}).`
+            );
+            return {
+                success: false,
+                status: "needs_repair",
+                needsRepair: true,
+                message:
+                    "La sesión requiere un nuevo emparejamiento (POST /repair). El mensaje no fue enviado.",
+            };
+        }
+
         if (this.status !== "open" || this.isProcessingQueue) {
+            // Enforce the queue cap: drop the OLDEST entry so a long outage (or
+            // a flood) cannot grow memory without bound. Exactly one entry is
+            // pushed per call, so a single drop is all that is ever needed —
+            // an `if` cannot spin, a `while` can (e.g. with a negative cap).
+            if (this.messageQueue.length >= this.maxQueueSize) {
+                this.messageQueue.shift();
+                logger.warn(
+                    `[${this.sessionId}] Message queue reached the cap (${this.maxQueueSize}). Dropped the oldest message.`
+                );
+            }
+
             this.messageQueue.push({ number, message });
 
             const reason = this.isProcessingQueue

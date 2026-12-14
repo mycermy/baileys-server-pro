@@ -1,7 +1,59 @@
 import fs from "fs/promises";
+import path from "path";
+import { fileURLToPath } from "url";
 import SessionManager from "../../services/SessionManager.js";
 import logger from "../../utils/logger.js";
 import { resolvePN } from "../../services/LidResolver.js";
+import { buildRejectedArchivePath } from "../../utils/sessionArchive.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SESSIONS_DIR = path.join(__dirname, "..", "..", "..", "sessions");
+
+/**
+ * Session ids end up in `path.join(SESSIONS_DIR, sessionId)` and — from
+ * repair() — in `fs.rename()`. They must therefore never carry path
+ * separators or `..` segments, or an authenticated caller could point the
+ * repair endpoint at an arbitrary directory.
+ *
+ * One helper for every entry point (start + repair) so the rules cannot drift.
+ * All production ids pass: MNG_AUTOSERV, MNG_AUTOSERV_KEPALA_BATAS, ZRInvois,
+ * ZRWorkshop_Demo.
+ */
+const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * @param {unknown} sessionId
+ * @returns {boolean} True only for a short, flat, safe session id.
+ */
+function isValidSessionId(sessionId) {
+    if (typeof sessionId !== "string") return false;
+    if (!SESSION_ID_RE.test(sessionId)) return false;
+    // The class allows "." so these three must be rejected explicitly.
+    if (sessionId === "." || sessionId === "..") return false;
+    if (sessionId.includes("..")) return false;
+    if (sessionId.includes("/") || sessionId.includes("\\")) return false;
+    return true;
+}
+
+/**
+ * Check whether a filesystem path exists (fs/promises has no exists()).
+ *
+ * Module-level on purpose: Express invokes route handlers without binding
+ * `this`, so a `this._pathExists()` helper on the class would throw
+ * "Cannot read properties of undefined" at request time.
+ *
+ * @param {string} target
+ * @returns {Promise<boolean>}
+ */
+async function pathExists(target) {
+    try {
+        await fs.access(target);
+        return true;
+    } catch {
+        return false;
+    }
+}
 
 /**
  * SessionController
@@ -21,6 +73,15 @@ class SessionController {
             return res.status(400).json({
                 success: false,
                 message: "The sessionId field is required.",
+            });
+        }
+
+        // Validate BEFORE anything touches the filesystem — SessionManager
+        // builds `sessions/<sessionId>` from this value.
+        if (!isValidSessionId(sessionId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid session id.",
             });
         }
 
@@ -73,6 +134,11 @@ class SessionController {
             sessionId: session.sessionId,
             status: session.status,
             qr: session.qr,
+            // Additive repair-state fields. Laravel only reads `status`, so
+            // extra keys are backward-compatible.
+            needsRepair: session.status === "needs_repair",
+            repairReason: session.repairReason ?? null,
+            pendingMessages: session.messageQueue?.length ?? 0,
         });
     }
 
@@ -92,6 +158,22 @@ class SessionController {
             return res
                 .status(404)
                 .json({ success: false, message: "Session not found." });
+        }
+
+        // A needs_repair session holds credentials WhatsApp rejected. Calling
+        // init() again would take the LOGIN path (no QR is ever emitted), so
+        // this endpoint must not restart it — and must not wipe the session
+        // either (the Laravel cron wasap:check-sessions polls this every 15
+        // minutes). Only POST /repair can recover it.
+        if (session.status === "needs_repair") {
+            return res.status(200).json({
+                success: true,
+                status: "needs_repair",
+                needsRepair: true,
+                qr: null,
+                message:
+                    "Session requires re-pairing. POST /repair to start a fresh pairing.",
+            });
         }
 
         // If session failed, restart it here.
@@ -139,6 +221,177 @@ class SessionController {
     }
 
     /**
+     * Re-pair a session whose credentials WhatsApp has permanently rejected.
+     *
+     * The rejected credential files are ARCHIVED (never deleted) to
+     * `sessions/<sessionId>.rejected-<ISO timestamp>`, a fresh empty session
+     * directory is created with the same webhookUrl, and init() is restarted so
+     * Baileys takes the REGISTRATION path and emits a QR.
+     *
+     * @async
+     * @param {import('express').Request} req - Express request object. Requires sessionId in params.
+     * @param {import('express').Response} res - Express response object.
+     * @returns {Promise<void>}
+     */
+    async repair(req, res) {
+        const { sessionId } = req.params;
+
+        // Validate BEFORE any filesystem use: sessionId is joined onto
+        // SESSIONS_DIR and then renamed, so `../` segments would turn this
+        // endpoint into an arbitrary-directory rename.
+        if (!isValidSessionId(sessionId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid session id.",
+            });
+        }
+
+        const session = SessionManager.getSession(sessionId);
+
+        if (!session) {
+            return res
+                .status(404)
+                .json({ success: false, message: "Session not found." });
+        }
+
+        // Precondition: only a session WhatsApp permanently rejected may be
+        // archived. Without this, POST /repair on an open/connecting session
+        // renamed the LIVE credential directory away and re-initialised,
+        // silently unpairing a working device. `force` remains available for
+        // genuinely stuck sessions.
+        const force =
+            req.query?.force === "1" ||
+            req.query?.force === "true" ||
+            req.body?.force === true ||
+            req.body?.force === "1" ||
+            req.body?.force === "true";
+
+        if (session.status !== "needs_repair" && !force) {
+            return res.status(200).json({
+                success: false,
+                sessionId: sessionId,
+                status: session.status,
+                needsRepair: false,
+                message: `Session is not in needs_repair (status: ${session.status}). Pass force=1 to re-pair anyway.`,
+            });
+        }
+
+        if (session.status !== "needs_repair") {
+            logger.warn(
+                `[${sessionId}] Forced repair requested for a session in status "${session.status}" — archiving live credentials.`
+            );
+        }
+
+        const sessionDir = path.join(SESSIONS_DIR, sessionId);
+        const metadataPath = path.join(sessionDir, "metadata.json");
+
+        // Quiesce the socket BEFORE the directory swap. Baileys' saveCreds
+        // writes into the path captured by useMultiFileAuthState() at init time;
+        // if the socket is still alive after the rename it keeps flushing
+        // credentials — into the archived directory, or into the freshly
+        // recreated one, corrupting the new pairing. Same teardown as
+        // WhatsappSession.init(): drop listeners, end, then null the reference
+        // so late events are ignored by the identity guard.
+        if (session.sock) {
+            const previous = session.sock;
+            try {
+                previous.ev?.removeAllListeners?.();
+            } catch (error) {
+                logger.debug(
+                    `[${sessionId}] Could not remove listeners from the socket before repair: ${error.message}`
+                );
+            }
+            try {
+                previous.end(undefined);
+            } catch (error) {
+                logger.debug(
+                    `[${sessionId}] Could not end the socket before repair: ${error.message}`
+                );
+            }
+            session.sock = null;
+        }
+
+        // Preserve the webhook URL: it is the only metadata the caller cannot
+        // re-derive from the in-memory instance after the directory is archived.
+        let webhookUrl = session.webhookUrl ?? null;
+        try {
+            const raw = await fs.readFile(metadataPath, "utf-8");
+            const metadata = JSON.parse(raw);
+            if (metadata.webhookUrl !== undefined) {
+                webhookUrl = metadata.webhookUrl || null;
+            }
+        } catch (error) {
+            logger.warn(
+                `[${sessionId}] Could not read metadata.json before repair, keeping in-memory webhook: ${error.message}`
+            );
+        }
+
+        try {
+            // Archive the rejected credentials — never hard-delete, they must
+            // stay recoverable for forensic purposes. The helper keeps the
+            // readable timestamp and adds a random suffix so two repairs in the
+            // same millisecond cannot clobber each other.
+            const archivePath = await buildRejectedArchivePath(
+                sessionDir,
+                pathExists
+            );
+
+            if (await pathExists(sessionDir)) {
+                await fs.rename(sessionDir, archivePath);
+                logger.warn(
+                    `[${sessionId}] Rejected credentials archived to ${path.basename(archivePath)}`
+                );
+            }
+
+            // Recreate the session directory with the same metadata shape that
+            // SessionManager.startSession() writes.
+            await fs.mkdir(sessionDir, { recursive: true });
+            const metadata = {
+                sessionId: sessionId,
+                webhookUrl: webhookUrl,
+                createdAt: new Date().toISOString(),
+            };
+            await fs.writeFile(
+                metadataPath,
+                JSON.stringify(metadata, null, 2)
+            );
+
+            // Reset the in-memory state before starting a fresh pairing.
+            session.retryCount = 0;
+            session.failedAt = null;
+            session.repairReason = null;
+            // Cleared IN PLACE: an in-flight processMessageQueue() still holds
+            // this array reference and would otherwise `unshift()` a stale job
+            // onto the array we no longer read.
+            session.messageQueue.length = 0;
+            session.status = "starting";
+            session.qr = null;
+
+            await session.init();
+
+            // init() is async and the QR arrives on the connection.update
+            // event — give it a moment, same precedent as getQrCode().
+            setTimeout(() => {
+                res.status(200).json({
+                    success: true,
+                    sessionId: sessionId,
+                    status: session.status,
+                    qr: session.qr,
+                    message:
+                        "Pairing restarted. Scan the QR code to re-link the device.",
+                });
+            }, 2000);
+        } catch (error) {
+            logger.error({ error }, `Error repairing the session ${sessionId}`);
+            res.status(500).json({
+                success: false,
+                message: "Error repairing the session.",
+                error: error.message,
+            });
+        }
+    }
+
+    /**
      * Send a text message using a WhatsApp session.
      * @async
      * @param {import('express').Request} req - Express request object. Requires sessionId in params and number/message in body.
@@ -166,9 +419,18 @@ class SessionController {
 
         try {
             const result = await session.sendMessage(number, message);
+            // Propagate the session's own verdict. `success` was hard-coded to
+            // true, so the needs_repair refusal ({ success: false }) reached the
+            // caller as a successful send and Laravel counted it as delivered.
+            // The queued branch reports success:true and _performSendMessage
+            // returns the raw Baileys object (success === undefined, and
+            // `undefined !== false` is true), so only a real refusal flips it.
+            const sent = result?.success !== false;
             res.status(200).json({
-                success: true,
-                message: "Message sent successfully.",
+                success: sent,
+                message: sent
+                    ? "Message sent successfully."
+                    : result?.message || "Message was not sent.",
                 details: result,
             });
         } catch (error) {
@@ -543,4 +805,7 @@ class SessionController {
  * @type {SessionController}
  */
 const sessionController = new SessionController();
+// Named export for the id allowlist so it can be asserted independently of
+// Express (the repo has no test runner). Additive — nothing else changes.
+export { isValidSessionId };
 export default sessionController;

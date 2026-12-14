@@ -5,6 +5,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import WhatsappSession from "./WhatsappSession.js";
 import logger from "../utils/logger.js";
+import { isRejectedArchiveName } from "../utils/sessionArchive.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,6 +59,16 @@ class SessionManager {
             }
 
             // Si la sesión está en estado fallido, la reinicia.
+            // `needs_repair` is deliberately NOT restarted: WhatsApp rejected
+            // those credentials, so re-running init() with them fails forever.
+            // Only a human (POST /api/sessions/:sessionId/repair) can fix it.
+            if (existingSession.status === "needs_repair") {
+                logger.warn(
+                    `[${sessionId}] Session needs re-pairing (${existingSession.repairReason || "unknown reason"}). Not restarting with the rejected credentials — call POST /api/sessions/${sessionId}/repair to pair again.`
+                );
+                return existingSession;
+            }
+
             if (existingSession.status === "max_retries_reached") {
                 logger.info(
                     `[${sessionId}] The session is in failed state. Restarting from 'start'`
@@ -101,6 +112,11 @@ class SessionManager {
         }
         const sessionFolders = fs.readdirSync(SESSIONS_DIR);
         for (const sessionId of sessionFolders) {
+            // Rejected-credential archives created by the repair endpoint are
+            // forensic copies, NOT live sessions. Restoring one would reconnect
+            // with the very credentials WhatsApp rejected.
+            if (isRejectedArchiveName(sessionId)) continue;
+
             const metadataPath = path.join(
                 SESSIONS_DIR,
                 sessionId,
@@ -157,6 +173,9 @@ class SessionManager {
             const now = Date.now();
 
             for (const [sessionId, session] of this.sessions) {
+                // Only "max_retries_reached" is revived. "needs_repair" is
+                // intentionally excluded — its credentials were rejected by
+                // WhatsApp and only a human re-pair can restore it.
                 if (session.status !== "max_retries_reached") {
                     continue;
                 }
@@ -248,6 +267,10 @@ class SessionManager {
                 phoneNumber,
                 pushName,
                 platform,
+                // Additive repair-state fields (backward-compatible)
+                needsRepair: session.status === "needs_repair",
+                repairReason: session.repairReason ?? null,
+                pendingMessages: session.messageQueue?.length ?? 0,
             });
         }
 
@@ -259,6 +282,10 @@ class SessionManager {
 
                 // Skip hidden/system files like .DS_Store
                 if (folder.startsWith(".")) continue;
+
+                // Skip rejected-credential archives produced by POST /repair —
+                // they are forensic copies, not sessions.
+                if (isRejectedArchiveName(folder)) continue;
 
                 const folderPath = path.join(SESSIONS_DIR, folder);
                 if (!fs.statSync(folderPath).isDirectory()) continue;

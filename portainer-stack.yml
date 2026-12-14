@@ -23,6 +23,22 @@ services:
       - API_KEY=${API_KEY:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-}
       - WA_VERSION=${WA_VERSION:-}
+      # --- IPv4-first DNS (REQUIRED on the VPS) ---
+      # The container has NO IPv6 connectivity (EnableIPv6=false; only `lo` has
+      # an inet6 entry). Node still resolves AAAA records first and then hangs
+      # / fails on them, which surfaces as intermittent Baileys connect errors.
+      # curl -4 to web.whatsapp.com returns 200, curl -6 returns 000.
+      # This MUST live here (not as a manual `docker exec` hotfix) so it
+      # survives a Portainer stack redeploy.
+      - NODE_OPTIONS=${NODE_OPTIONS:---dns-result-order=ipv4first}
+      # Baileys' own pino level. Leave "silent" in production; set "debug" only
+      # while diagnosing a disconnect (it logs key material, so keep it short).
+      - BAILEYS_LOG_LEVEL=${BAILEYS_LOG_LEVEL:-silent}
+      # Session watchdog tunables
+      - WATCHDOG_INTERVAL_MS=${WATCHDOG_INTERVAL_MS:-300000}
+      - RETRY_COOLDOWN_MS=${RETRY_COOLDOWN_MS:-900000}
+      # Outbound message queue cap per session (oldest entries are dropped)
+      - MAX_QUEUE_SIZE=${MAX_QUEUE_SIZE:-100}
     # IMPORTANT — see README.md "Deployment files" section.
     # This stack uses named volumes intentionally for production (VPS).
     # Do NOT change to bind mounts here without also updating the VPS backup/restore strategy.

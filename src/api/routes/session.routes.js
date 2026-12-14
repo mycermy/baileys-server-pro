@@ -102,6 +102,66 @@ router.get("/:sessionId/qr", requireScope, SessionController.getQrCode);
 
 /**
  * @swagger
+ * /api/sessions/{sessionId}/repair:
+ *   post:
+ *     summary: Re-pair a session whose credentials were permanently rejected
+ *     description: >
+ *       Archives the rejected credential folder to
+ *       `sessions/<sessionId>.rejected-<timestamp>-<rand>` (never deleted),
+ *       recreates an empty session directory preserving the webhookUrl, and
+ *       restarts pairing so a fresh QR code is emitted. Use this when the status
+ *       endpoint reports `needs_repair: true`. GET /qr stays non-destructive and
+ *       never performs this. The session must be in `needs_repair`; pass
+ *       `?force=1` (or `force: true` in the body) to re-pair a live session.
+ *     tags: [Sessions]
+ *     parameters:
+ *       - in: path
+ *         name: sessionId
+ *         required: true
+ *         schema:
+ *           type: string
+ *         description: The session ID.
+ *       - in: query
+ *         name: force
+ *         required: false
+ *         schema:
+ *           type: string
+ *           enum: ["1", "true"]
+ *         description: Re-pair even when the session is not in `needs_repair`.
+ *     responses:
+ *       '200':
+ *         description: >
+ *           Pairing restarted; `qr` holds the new pairing code when ready.
+ *           Also returned with `success: false` when the session is not in
+ *           `needs_repair` and `force` was not passed.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                 sessionId:
+ *                   type: string
+ *                 status:
+ *                   type: string
+ *                   example: "connecting"
+ *                 qr:
+ *                   type: string
+ *                   nullable: true
+ *                 message:
+ *                   type: string
+ *       '400':
+ *         description: Invalid session id.
+ *       '404':
+ *         description: Session not found.
+ *       '500':
+ *         description: Error repairing the session.
+ */
+router.post("/:sessionId/repair", requireScope, SessionController.repair);
+
+/**
+ * @swagger
  * /api/sessions/{sessionId}/status:
  *   get:
  *     summary: Get the status of a specific session
