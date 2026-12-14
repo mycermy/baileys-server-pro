@@ -34,6 +34,9 @@ nano .env
 - **`RETRY_COOLDOWN_MS`** *(optional)* — How long a parked session waits before the watchdog retries it (default `900000`).
 - **`MAX_QUEUE_SIZE`** *(optional)* — Maximum messages queued per session while disconnected (default `100`); the oldest are dropped first. Non-positive or non-numeric values are clamped to `100`.
 - **`WA_VERSION`** — **Leave empty in production** so the server follows the live WhatsApp Web client version read from `sw.js`. A pin goes stale within weeks and is rejected (405 / permanent 500 `Connection Failure`). If a pin is set, the server logs a warning whenever it differs from the live version.
+- **`WA_VERSION_FETCH_TIMEOUT_MS`** *(optional)* — Upper bound in milliseconds (default `5000`) for the network lookups used while resolving the WhatsApp Web version (`sw.js` and the Baileys GitHub fallback). On timeout resolution falls through to the next source instead of blocking the connect path.
+- **`SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `EMAIL_NOTIFY_TO`** *(optional)* — Operator email alerts. When **both** `SMTP_USER` and `EMAIL_NOTIFY_TO` are set, a session that parks in `needs_repair` sends one alert email to `EMAIL_NOTIFY_TO` (reusing `src/utils/notification.js`). When they are not set, alerting is disabled and a single warning is logged — the disconnect path is never blocked. Transport errors are caught and logged.
+- **`WA_ALERT_DEDUPE_MS`** *(optional)* — Minimum interval in milliseconds (default `3600000`, i.e. 1 hour) between two `needs_repair` alerts for the same session, so a reconnect storm cannot send repeated emails.
 
 #### Per-session API-key registry (`sessions/keys.json`)
 
@@ -304,8 +307,24 @@ curl -X POST http://127.0.0.1:3000/api/sessions/ZRInvois/repair -H "X-API-Key: $
 The rejected credential folder is archived to `sessions/<sessionId>.rejected-<timestamp>`
 (never deleted) and `webhookUrl` is preserved. Scan the returned QR to re-link the device.
 
+Two overlapping repair calls do not race: the second one is answered with
+`{"success": false, "message": "A repair for this session is already in progress."}`
+(HTTP 200) without touching the filesystem.
+
+When SMTP alerting is configured (see `SMTP_*` / `EMAIL_NOTIFY_TO` above), a session parking
+in `needs_repair` also sends an alert email — at most once per hour per session
+(`WA_ALERT_DEDUPE_MS`). If it is not configured, only a warning is logged.
+
 A disconnect with `Stream Errored (ack)` / statusCode 500 is **transient** and still reconnects
 automatically — only the states above require re-pairing.
+
+### Tests
+
+The repo uses Node's **built-in** test runner (Node 22+, no extra dependency):
+
+```bash
+npm test
+```
 
 ---
 

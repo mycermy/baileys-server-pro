@@ -14,6 +14,7 @@ import {
 } from "@whiskeysockets/baileys";
 
 import logger from "../utils/logger.js";
+import { sendEmailAlert } from "../utils/notification.js";
 import SessionManager from "./SessionManager.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -57,6 +58,32 @@ function resolveBaileysLogLevel(raw) {
 }
 
 /**
+ * Warn only ONCE per process that email alerting is unavailable. A session that
+ * parks in needs_repair must still log, but an unconfigured channel must not
+ * produce a warning per reconnect.
+ */
+let alertingDisabledWarned = false;
+
+/**
+ * Minimal HTML escape for values interpolated into an alert email body.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function escapeHtml(value) {
+    return String(value).replace(
+        /[&<>"']/g,
+        (char) =>
+            ({
+                "&": "&amp;",
+                "<": "&lt;",
+                ">": "&gt;",
+                '"': "&quot;",
+                "'": "&#39;",
+            })[char]
+    );
+}
+
+/**
  * Represents a WhatsApp session, manages connection, authentication, message queue, and webhook integration.
  */
 class WhatsappSession {
@@ -68,6 +95,9 @@ class WhatsappSession {
     constructor(sessionId, webhookUrl = null) {
         this.sessionId = sessionId;
         this.sock = null;
+        // Re-entrancy guard for init(). A concurrent caller joins this promise
+        // instead of building a second socket (see init()).
+        this._initInFlight = null;
         this.status = "starting";
         this.qr = null;
         // Baileys' own logger. Hidden by default (silent) to avoid log spam, but
@@ -93,6 +123,10 @@ class WhatsappSession {
         // re-pair via POST /api/sessions/:sessionId/repair — it is never
         // auto-revived with the rejected credentials.
         this.repairReason = null;
+
+        // Dedupe stamp for the operator alert raised when the session parks in
+        // needs_repair. A reconnect storm must not email on every attempt.
+        this._lastNeedsRepairAlertAt = 0;
 
         this.messageQueue = [];
         this.isProcessingQueue = false;
@@ -242,6 +276,54 @@ class WhatsappSession {
     }
 
     /**
+     * Upper bound (ms) for a WhatsApp-version network lookup.
+     *
+     * Both `fetchLatestWaWebVersion()` (sw.js) and `fetchLatestBaileysVersion()`
+     * (raw.githubusercontent.com) call `fetch()` with NO timeout, and they run
+     * inside init() — a hung DNS/TLS handshake therefore blocked the whole
+     * connect path forever. A malformed value falls back to the 5s default
+     * rather than disabling the bound.
+     *
+     * @returns {number}
+     * @private
+     */
+    static _versionFetchTimeoutMs() {
+        const parsed = parseInt(
+            process.env.WA_VERSION_FETCH_TIMEOUT_MS || "5000",
+            10
+        );
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : 5000;
+    }
+
+    /**
+     * Reject if `promise` has not settled within `ms`.
+     *
+     * The losing branch of the race keeps its rejection handler attached, so a
+     * late failure from the abandoned lookup is consumed (no unhandled
+     * rejection). The timer is deliberately NOT unref'd: it is what guarantees
+     * the race settles, and it lives for at most `ms`.
+     *
+     * @template T
+     * @param {Promise<T>} promise - The network lookup to bound.
+     * @param {number} ms - Timeout in milliseconds.
+     * @returns {Promise<T>}
+     * @private
+     */
+    static _withTimeout(promise, ms) {
+        let timer;
+        const timeout = new Promise((_resolve, reject) => {
+            timer = setTimeout(
+                () => reject(new Error(`lookup timed out after ${ms}ms`)),
+                ms
+            );
+        });
+
+        return Promise.race([promise, timeout]).finally(() =>
+            clearTimeout(timer)
+        );
+    }
+
+    /**
      * Resolve the WhatsApp Web client version to advertise during the handshake.
      *
      * `fetchLatestBaileysVersion()` reads the version from the Baileys repo on
@@ -255,10 +337,16 @@ class WhatsappSession {
      * Order: explicit WA_VERSION pin -> live sw.js -> GitHub master -> library default.
      * The pin exists so a broken scrape can be overridden without a rebuild.
      *
+     * Every network lookup is bounded by WA_VERSION_FETCH_TIMEOUT_MS (default
+     * 5000) so a hung DNS/TLS call cannot block init(). A timeout behaves
+     * exactly like the existing fetch failure: it falls through to the next
+     * source and never throws out of this method.
+     *
      * @returns {Promise<number[]|undefined>} e.g. [2, 3000, 1056633114],
      *   or undefined to let makeWASocket use its own default.
      */
     static async resolveWaVersion() {
+        const timeoutMs = WhatsappSession._versionFetchTimeoutMs();
         const pinned = (process.env.WA_VERSION || "").trim();
         if (pinned) {
             const parts = pinned.split(".").map((part) => parseInt(part, 10));
@@ -267,9 +355,14 @@ class WhatsappSession {
 
                 // The pin intentionally wins (explicit config must be obeyed),
                 // but a stale pin is a silent time bomb. Fetch the live version
-                // and warn when it has drifted. Never fatal.
+                // and warn when it has drifted. Never fatal — and a timed-out
+                // lookup is only logged at debug (the pin already resolved the
+                // version, so the drift check is purely advisory).
                 try {
-                    const { version: live } = await fetchLatestWaWebVersion();
+                    const { version: live } = await WhatsappSession._withTimeout(
+                        fetchLatestWaWebVersion(),
+                        timeoutMs
+                    );
                     if (
                         Array.isArray(live) &&
                         live.length === 3 &&
@@ -281,7 +374,7 @@ class WhatsappSession {
                     }
                 } catch (error) {
                     logger.debug(
-                        `[version] Could not compare WA_VERSION pin with the live version: ${error.message}`
+                        `[version] Skipped WA_VERSION drift check (live lookup unavailable or timed out): ${error.message}`
                     );
                 }
 
@@ -293,7 +386,10 @@ class WhatsappSession {
         }
 
         try {
-            const { version, isLatest } = await fetchLatestWaWebVersion();
+            const { version, isLatest } = await WhatsappSession._withTimeout(
+                fetchLatestWaWebVersion(),
+                timeoutMs
+            );
             if (isLatest) {
                 logger.info(
                     `[version] Using live WhatsApp Web client version: ${version.join(".")}`
@@ -305,7 +401,10 @@ class WhatsappSession {
         }
 
         try {
-            const { version } = await fetchLatestBaileysVersion();
+            const { version } = await WhatsappSession._withTimeout(
+                fetchLatestBaileysVersion(),
+                timeoutMs
+            );
             logger.warn(
                 `[version] Falling back to Baileys GitHub version: ${version.join(".")} — this may be stale and rejected with 405`
             );
@@ -318,9 +417,67 @@ class WhatsappSession {
 
     /**
      * Initializes the WhatsApp socket connection and authentication state.
+     *
+     * Re-entrant: init() is called concurrently by the reconnect timer
+     * (startReconnecting), the SessionManager watchdog (max_retries_reached
+     * revival), startSession() on a parked session, GET /qr restarting a failed
+     * session, and POST /repair. Without a guard, two calls each built a socket
+     * and raced on this.sock — the loser leaked, or its teardown destroyed the
+     * winner's fresh socket. A concurrent caller now joins the in-flight
+     * attempt and returns (no throw, no second socket).
+     *
      * @returns {Promise<void>}
      */
     async init() {
+        if (this._initInFlight) {
+            logger.debug(
+                `[${this.sessionId}] init() already in flight — joining the existing attempt`
+            );
+            try {
+                await this._initInFlight;
+            } catch (error) {
+                // _init() wraps its body, but a follower must never be handed
+                // a rejected promise even if that ever changes.
+                logger.error(
+                    { error },
+                    `[${this.sessionId}] In-flight init() failed while a concurrent caller awaited it`
+                );
+            }
+            return;
+        }
+
+        const attempt = this._init();
+        this._initInFlight = attempt;
+        // Followers await this promise too, so its failure must never surface
+        // as an unhandled rejection.
+        attempt.catch(() => {});
+        try {
+            await attempt;
+        } catch (error) {
+            // _init() already logs and swallows, but init() is awaited by
+            // callers that do not catch (e.g. restoreSessions' fire-and-forget
+            // startSession). Guarantee it never rejects.
+            logger.error(
+                { error },
+                `[${this.sessionId}] init() attempt failed: ${error.message}`
+            );
+        } finally {
+            // Cleared in `finally` so a failed init can be retried later and a
+            // rejection can never leave the guard set. The identity check keeps
+            // a still-running newer attempt from having its guard wiped.
+            if (this._initInFlight === attempt) {
+                this._initInFlight = null;
+            }
+        }
+    }
+
+    /**
+     * Single socket bring-up attempt. Only reached through init(), which
+     * serialises concurrent callers via `_initInFlight`.
+     * @returns {Promise<void>}
+     * @private
+     */
+    async _init() {
         try {
             // Tear down a socket left over from a previous attempt. Without
             // this, every retry leaks a socket plus its listeners.
@@ -621,6 +778,11 @@ class WhatsappSession {
                 logger.error(
                     `[${this.sessionId}] Permanent disconnect (${classification.reason}). Retries stopped — call POST /api/sessions/${this.sessionId}/repair to re-pair.`
                 );
+
+                // Operator-visible signal. Non-fatal by contract: the email is
+                // fire-and-forget, deduplicated and never blocks or throws into
+                // the disconnect path.
+                this._raiseNeedsRepairAlert(classification.reason);
                 return;
             }
 
@@ -634,6 +796,8 @@ class WhatsappSession {
             this.retryCount = 0;
             this.failedAt = null;
             this.repairReason = null;
+            // Re-arm the needs_repair alert for a future park.
+            this._lastNeedsRepairAlertAt = 0;
             this.qr = null;
             this.processMessageQueue();
         }
@@ -702,6 +866,86 @@ class WhatsappSession {
             .filter(([, value]) => value !== null && value !== undefined)
             .map(([key, value]) => `${key}=${value}`)
             .join(" | ");
+    }
+
+    /**
+     * Raise an operator alert when this session parks in needs_repair.
+     *
+     * Reuses src/utils/notification.js (nodemailer) instead of a second mailer.
+     * Contract:
+     *  - Only sends when the SMTP env is configured; otherwise warns ONCE per
+     *    process that alerting is disabled and returns.
+     *  - Deduplicated per session: a park produces one alert even if the
+     *    disconnect handler runs repeatedly (WA_ALERT_DEDUPE_MS, default 1h).
+     *  - Never throws and never blocks the disconnect path — the send is
+     *    fire-and-forget with its own catch.
+     *
+     * @param {string} reason - classification.reason from _classifyDisconnect
+     * @returns {void}
+     * @private
+     */
+    _raiseNeedsRepairAlert(reason) {
+        try {
+            const configured = Boolean(
+                process.env.SMTP_USER && process.env.EMAIL_NOTIFY_TO
+            );
+
+            if (!configured) {
+                if (!alertingDisabledWarned) {
+                    alertingDisabledWarned = true;
+                    logger.warn(
+                        "Email alerting is disabled — SMTP_USER and EMAIL_NOTIFY_TO are not both set. " +
+                            "A session parking in needs_repair will only be logged."
+                    );
+                }
+                return;
+            }
+
+            const dedupeMs = (() => {
+                const parsed = parseInt(
+                    process.env.WA_ALERT_DEDUPE_MS || "3600000",
+                    10
+                );
+                return Number.isFinite(parsed) && parsed >= 0
+                    ? parsed
+                    : 3600000;
+            })();
+
+            const now = Date.now();
+            if (now - this._lastNeedsRepairAlertAt < dedupeMs) {
+                logger.debug(
+                    `[${this.sessionId}] Skipping duplicate needs_repair alert (dedupe window ${dedupeMs}ms)`
+                );
+                return;
+            }
+            this._lastNeedsRepairAlertAt = now;
+
+            const body = `
+                <p>La sesión de WhatsApp <strong>${escapeHtml(this.sessionId)}</strong> se ha detenido de forma permanente.</p>
+                <p><strong>Motivo:</strong> ${escapeHtml(reason)}</p>
+                <p>Los reintentos automáticos están detenidos. Se requiere un nuevo emparejamiento manual:</p>
+                <pre>curl -X POST "\${API_BASE_URL:-http://127.0.0.1:3000}/api/sessions/${escapeHtml(this.sessionId)}/repair" -H "X-API-Key: \$API_KEY"</pre>
+            `;
+
+            // Fire-and-forget: sendEmailAlert() already catches transport
+            // errors, this catch covers anything else (e.g. sync throw).
+            Promise.resolve(
+                sendEmailAlert(
+                    `Sesión ${this.sessionId} requiere re-emparejamiento (needs_repair)`,
+                    body
+                )
+            ).catch((error) => {
+                logger.error(
+                    { error },
+                    `[${this.sessionId}] Could not deliver the needs_repair email alert`
+                );
+            });
+        } catch (error) {
+            logger.error(
+                { error },
+                `[${this.sessionId}] Could not raise the needs_repair alert`
+            );
+        }
     }
 
     /**

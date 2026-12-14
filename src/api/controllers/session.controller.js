@@ -11,6 +11,20 @@ const __dirname = path.dirname(__filename);
 const SESSIONS_DIR = path.join(__dirname, "..", "..", "..", "sessions");
 
 /**
+ * Session ids with a repair currently in progress.
+ *
+ * Two overlapping POST /repair calls for the same session both reach
+ * buildRejectedArchivePath()/fs.rename() and rename the directory out from
+ * under each other. The second call is answered without touching the
+ * filesystem; the id is released in a `finally` so a failed repair can be
+ * retried immediately.
+ *
+ * Module-level (not a class field) because Express invokes route handlers
+ * without binding `this` to the controller instance.
+ */
+const repairsInFlight = new Set();
+
+/**
  * Session ids end up in `path.join(SESSIONS_DIR, sessionId)` and — from
  * repair() — in `fs.rename()`. They must therefore never carry path
  * separators or `..` segments, or an authenticated caller could point the
@@ -254,140 +268,162 @@ class SessionController {
                 .json({ success: false, message: "Session not found." });
         }
 
-        // Precondition: only a session WhatsApp permanently rejected may be
-        // archived. Without this, POST /repair on an open/connecting session
-        // renamed the LIVE credential directory away and re-initialised,
-        // silently unpairing a working device. `force` remains available for
-        // genuinely stuck sessions.
-        const force =
-            req.query?.force === "1" ||
-            req.query?.force === "true" ||
-            req.body?.force === true ||
-            req.body?.force === "1" ||
-            req.body?.force === "true";
-
-        if (session.status !== "needs_repair" && !force) {
+        // A second repair for the same session must not rename the directory
+        // while the first is mid-swap. Answered BEFORE any filesystem access.
+        if (repairsInFlight.has(sessionId)) {
+            logger.warn(
+                `[${sessionId}] Duplicate repair request ignored — one is already in progress.`
+            );
             return res.status(200).json({
                 success: false,
-                sessionId: sessionId,
-                status: session.status,
-                needsRepair: false,
-                message: `Session is not in needs_repair (status: ${session.status}). Pass force=1 to re-pair anyway.`,
+                message: "A repair for this session is already in progress.",
             });
         }
 
-        if (session.status !== "needs_repair") {
-            logger.warn(
-                `[${sessionId}] Forced repair requested for a session in status "${session.status}" — archiving live credentials.`
-            );
-        }
-
-        const sessionDir = path.join(SESSIONS_DIR, sessionId);
-        const metadataPath = path.join(sessionDir, "metadata.json");
-
-        // Quiesce the socket BEFORE the directory swap. Baileys' saveCreds
-        // writes into the path captured by useMultiFileAuthState() at init time;
-        // if the socket is still alive after the rename it keeps flushing
-        // credentials — into the archived directory, or into the freshly
-        // recreated one, corrupting the new pairing. Same teardown as
-        // WhatsappSession.init(): drop listeners, end, then null the reference
-        // so late events are ignored by the identity guard.
-        if (session.sock) {
-            const previous = session.sock;
-            try {
-                previous.ev?.removeAllListeners?.();
-            } catch (error) {
-                logger.debug(
-                    `[${sessionId}] Could not remove listeners from the socket before repair: ${error.message}`
-                );
-            }
-            try {
-                previous.end(undefined);
-            } catch (error) {
-                logger.debug(
-                    `[${sessionId}] Could not end the socket before repair: ${error.message}`
-                );
-            }
-            session.sock = null;
-        }
-
-        // Preserve the webhook URL: it is the only metadata the caller cannot
-        // re-derive from the in-memory instance after the directory is archived.
-        let webhookUrl = session.webhookUrl ?? null;
-        try {
-            const raw = await fs.readFile(metadataPath, "utf-8");
-            const metadata = JSON.parse(raw);
-            if (metadata.webhookUrl !== undefined) {
-                webhookUrl = metadata.webhookUrl || null;
-            }
-        } catch (error) {
-            logger.warn(
-                `[${sessionId}] Could not read metadata.json before repair, keeping in-memory webhook: ${error.message}`
-            );
-        }
+        // Reserve this session id for the duration of the repair so a
+        // concurrent POST /repair is answered without touching the disk.
+        repairsInFlight.add(sessionId);
 
         try {
-            // Archive the rejected credentials — never hard-delete, they must
-            // stay recoverable for forensic purposes. The helper keeps the
-            // readable timestamp and adds a random suffix so two repairs in the
-            // same millisecond cannot clobber each other.
-            const archivePath = await buildRejectedArchivePath(
-                sessionDir,
-                pathExists
-            );
+            // Precondition: only a session WhatsApp permanently rejected may be
+            // archived. Without this, POST /repair on an open/connecting session
+            // renamed the LIVE credential directory away and re-initialised,
+            // silently unpairing a working device. `force` remains available for
+            // genuinely stuck sessions.
+            const force =
+                req.query?.force === "1" ||
+                req.query?.force === "true" ||
+                req.body?.force === true ||
+                req.body?.force === "1" ||
+                req.body?.force === "true";
 
-            if (await pathExists(sessionDir)) {
-                await fs.rename(sessionDir, archivePath);
-                logger.warn(
-                    `[${sessionId}] Rejected credentials archived to ${path.basename(archivePath)}`
-                );
-            }
-
-            // Recreate the session directory with the same metadata shape that
-            // SessionManager.startSession() writes.
-            await fs.mkdir(sessionDir, { recursive: true });
-            const metadata = {
-                sessionId: sessionId,
-                webhookUrl: webhookUrl,
-                createdAt: new Date().toISOString(),
-            };
-            await fs.writeFile(
-                metadataPath,
-                JSON.stringify(metadata, null, 2)
-            );
-
-            // Reset the in-memory state before starting a fresh pairing.
-            session.retryCount = 0;
-            session.failedAt = null;
-            session.repairReason = null;
-            // Cleared IN PLACE: an in-flight processMessageQueue() still holds
-            // this array reference and would otherwise `unshift()` a stale job
-            // onto the array we no longer read.
-            session.messageQueue.length = 0;
-            session.status = "starting";
-            session.qr = null;
-
-            await session.init();
-
-            // init() is async and the QR arrives on the connection.update
-            // event — give it a moment, same precedent as getQrCode().
-            setTimeout(() => {
-                res.status(200).json({
-                    success: true,
+            if (session.status !== "needs_repair" && !force) {
+                return res.status(200).json({
+                    success: false,
                     sessionId: sessionId,
                     status: session.status,
-                    qr: session.qr,
-                    message:
-                        "Pairing restarted. Scan the QR code to re-link the device.",
+                    needsRepair: false,
+                    message: `Session is not in needs_repair (status: ${session.status}). Pass force=1 to re-pair anyway.`,
                 });
-            }, 2000);
-        } catch (error) {
-            logger.error({ error }, `Error repairing the session ${sessionId}`);
-            res.status(500).json({
-                success: false,
-                message: "Error repairing the session.",
-                error: error.message,
-            });
+            }
+
+            if (session.status !== "needs_repair") {
+                logger.warn(
+                    `[${sessionId}] Forced repair requested for a session in status "${session.status}" — archiving live credentials.`
+                );
+            }
+
+            const sessionDir = path.join(SESSIONS_DIR, sessionId);
+            const metadataPath = path.join(sessionDir, "metadata.json");
+
+            // Quiesce the socket BEFORE the directory swap. Baileys' saveCreds
+            // writes into the path captured by useMultiFileAuthState() at init time;
+            // if the socket is still alive after the rename it keeps flushing
+            // credentials — into the archived directory, or into the freshly
+            // recreated one, corrupting the new pairing. Same teardown as
+            // WhatsappSession.init(): drop listeners, end, then null the reference
+            // so late events are ignored by the identity guard.
+            if (session.sock) {
+                const previous = session.sock;
+                try {
+                    previous.ev?.removeAllListeners?.();
+                } catch (error) {
+                    logger.debug(
+                        `[${sessionId}] Could not remove listeners from the socket before repair: ${error.message}`
+                    );
+                }
+                try {
+                    previous.end(undefined);
+                } catch (error) {
+                    logger.debug(
+                        `[${sessionId}] Could not end the socket before repair: ${error.message}`
+                    );
+                }
+                session.sock = null;
+            }
+
+            // Preserve the webhook URL: it is the only metadata the caller cannot
+            // re-derive from the in-memory instance after the directory is archived.
+            let webhookUrl = session.webhookUrl ?? null;
+            try {
+                const raw = await fs.readFile(metadataPath, "utf-8");
+                const metadata = JSON.parse(raw);
+                if (metadata.webhookUrl !== undefined) {
+                    webhookUrl = metadata.webhookUrl || null;
+                }
+            } catch (error) {
+                logger.warn(
+                    `[${sessionId}] Could not read metadata.json before repair, keeping in-memory webhook: ${error.message}`
+                );
+            }
+
+            try {
+                // Archive the rejected credentials — never hard-delete, they must
+                // stay recoverable for forensic purposes. The helper keeps the
+                // readable timestamp and adds a random suffix so two repairs in the
+                // same millisecond cannot clobber each other.
+                const archivePath = await buildRejectedArchivePath(
+                    sessionDir,
+                    pathExists
+                );
+
+                if (await pathExists(sessionDir)) {
+                    await fs.rename(sessionDir, archivePath);
+                    logger.warn(
+                        `[${sessionId}] Rejected credentials archived to ${path.basename(archivePath)}`
+                    );
+                }
+
+                // Recreate the session directory with the same metadata shape that
+                // SessionManager.startSession() writes.
+                await fs.mkdir(sessionDir, { recursive: true });
+                const metadata = {
+                    sessionId: sessionId,
+                    webhookUrl: webhookUrl,
+                    createdAt: new Date().toISOString(),
+                };
+                await fs.writeFile(
+                    metadataPath,
+                    JSON.stringify(metadata, null, 2)
+                );
+
+                // Reset the in-memory state before starting a fresh pairing.
+                session.retryCount = 0;
+                session.failedAt = null;
+                session.repairReason = null;
+                // Cleared IN PLACE: an in-flight processMessageQueue() still holds
+                // this array reference and would otherwise `unshift()` a stale job
+                // onto the array we no longer read.
+                session.messageQueue.length = 0;
+                session.status = "starting";
+                session.qr = null;
+
+                await session.init();
+
+                // init() is async and the QR arrives on the connection.update
+                // event — give it a moment, same precedent as getQrCode().
+                setTimeout(() => {
+                    res.status(200).json({
+                        success: true,
+                        sessionId: sessionId,
+                        status: session.status,
+                        qr: session.qr,
+                        message:
+                            "Pairing restarted. Scan the QR code to re-link the device.",
+                    });
+                }, 2000);
+            } catch (error) {
+                logger.error({ error }, `Error repairing the session ${sessionId}`);
+                res.status(500).json({
+                    success: false,
+                    message: "Error repairing the session.",
+                    error: error.message,
+                });
+            }
+        } finally {
+            // Always release: a failed repair must be retryable, and a
+            // leaked id would permanently block the endpoint.
+            repairsInFlight.delete(sessionId);
         }
     }
 
